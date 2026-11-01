@@ -23,11 +23,16 @@ fn literal(text: &str) -> Value {
     if let Some(rest) = text.strip_prefix('\'') {
         return Value::Text(rest.to_owned());
     }
+    let digits = text.trim_start_matches(['+', '-']);
     let numeric = text
         .chars()
         .all(|c| c.is_ascii_digit() || ".-+eE".contains(c));
+    // Identifiers such as "007" or long account numbers must keep every digit.
+    let identifier_like =
+        (digits.len() > 1 && digits.starts_with('0') && !digits.starts_with("0."))
+            || digits.bytes().take_while(u8::is_ascii_digit).count() > 15;
     match text.parse::<f64>() {
-        Ok(n) if numeric && n.is_finite() => Value::Num(n),
+        Ok(n) if numeric && n.is_finite() && !identifier_like => Value::Num(n),
         _ => Value::Text(text.to_owned()),
     }
 }
@@ -243,6 +248,22 @@ mod tests {
         assert_eq!(s.value(0, 2), &Value::Text("7".into()));
         assert_eq!(s.value(0, 3), &Value::Text("nan".into()));
         assert_eq!(s.value(0, 4), &Value::Num(1.5));
+    }
+
+    #[test]
+    fn identifiers_keep_their_digits() {
+        let s = sheet(&[
+            (0, 0, "007"),
+            (0, 1, "12345678901234567890"),
+            (0, 2, "0.5"),
+            (0, 3, "0"),
+            (0, 4, "-3"),
+        ]);
+        assert_eq!(s.display(0, 0), "007");
+        assert_eq!(s.display(0, 1), "12345678901234567890");
+        assert_eq!(s.value(0, 2), &Value::Num(0.5));
+        assert_eq!(s.value(0, 3), &Value::Num(0.0));
+        assert_eq!(s.value(0, 4), &Value::Num(-3.0));
     }
 
     #[test]

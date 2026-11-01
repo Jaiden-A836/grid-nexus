@@ -92,6 +92,16 @@ fn draw_formula_bar(f: &mut Frame, app: &App, area: Rect) {
             None,
         ),
     };
+    let raw = app.sheet().raw(app.cursor.0, app.cursor.1);
+    let result = (cursor_x.is_none() && raw.starts_with('=')).then(|| {
+        let shown = app.sheet().display(app.cursor.0, app.cursor.1);
+        let room = avail.saturating_sub(content.chars().count() + 3);
+        if room == 0 {
+            String::new()
+        } else {
+            format!("  = {}", fit(&shown, room))
+        }
+    });
     let line = Line::from(vec![
         Span::styled(
             label,
@@ -102,6 +112,7 @@ fn draw_formula_bar(f: &mut Frame, app: &App, area: Rect) {
         ),
         Span::raw(" "),
         Span::raw(content),
+        Span::styled(result.unwrap_or_default(), Style::new().fg(muted())),
     ]);
     f.render_widget(
         Paragraph::new(line).style(Style::new().bg(surface_raised()).fg(text_primary())),
@@ -132,9 +143,9 @@ fn cell_text(text: &str, width: usize, right: bool) -> String {
     let inner = width.saturating_sub(2);
     let text = fit(text, inner);
     if right {
-        format!("{text:>inner$} ")
+        format!(" {text:>inner$} ")
     } else {
-        format!(" {text:<inner$}")
+        format!(" {text:<inner$} ")
     }
 }
 
@@ -171,7 +182,10 @@ fn draw_grid(f: &mut Frame, app: &mut App, area: Rect) {
     let mut columns = Vec::new();
     let mut used = 0;
     for c in left.. {
-        if used >= avail || c >= crate::formula::MAX_COLS {
+        // A sliver of a column is unreadable, so leave the remainder blank.
+        let remaining = avail.saturating_sub(used);
+        if remaining == 0 || c >= crate::formula::MAX_COLS || (remaining < 5 && !columns.is_empty())
+        {
             break;
         }
         let w = width_of(c).min(avail - used);
