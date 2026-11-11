@@ -29,7 +29,7 @@ fn run(args: Args) -> anyhow::Result<()> {
         Some(path) => App::new(Workbook::new(), Some(path)),
         None => App::new(Workbook::new(), None),
     };
-    theme::init();
+    theme::init_default();
     let (mut terminal, _guard) = terminal::start()?;
     app.run(&mut terminal)
 }

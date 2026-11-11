@@ -7,6 +7,7 @@ license = "MIT"
 rust-version = "1.98"
 
 [dependencies]
+forge-tui = { path = "../forge-tui" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 csv = "1"
