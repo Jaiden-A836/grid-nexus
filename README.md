@@ -2,6 +2,10 @@
 
 A lightweight, keyboard-driven terminal spreadsheet written in Rust. It edits cells, calculates formulas, and saves to a simple native format or CSV.
 
+## Mouse
+
+Everything has a button in the toolbar. Click a cell to select it, drag to select a range, double-click to edit, click a column letter or row number to select it, click the formula bar to edit, use the wheel to scroll (Shift for sideways), and click a sheet chip or `+` at the bottom.
+
 ## Build and run
 
 Requires a recent stable Rust toolchain (edition 2024).

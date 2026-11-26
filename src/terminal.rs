@@ -6,8 +6,8 @@ use anyhow::{Result, bail};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::supports_keyboard_enhancement;
@@ -28,7 +28,7 @@ fn restore(keyboard_enhanced: bool) {
     if keyboard_enhanced {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
     }
-    let _ = execute!(out, DisableBracketedPaste, Show);
+    let _ = execute!(out, DisableMouseCapture, DisableBracketedPaste, Show);
     ratatui::restore();
 }
 
@@ -38,7 +38,7 @@ pub fn start() -> Result<(DefaultTerminal, TerminalGuard)> {
     }
     let terminal = ratatui::try_init()?;
     let mut out = stdout();
-    let _ = execute!(out, EnableBracketedPaste);
+    let _ = execute!(out, EnableBracketedPaste, EnableMouseCapture);
     // Lets terminals that speak the kitty protocol report Ctrl+Shift combinations.
     let keyboard_enhanced = supports_keyboard_enhancement().unwrap_or(false)
         && execute!(

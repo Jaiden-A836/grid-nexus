@@ -4,7 +4,13 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use ratatui::DefaultTerminal;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use std::time::{Duration, Instant};
+
+use forge_ui::kit::HitMap;
+use ratatui::crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
 
 use crate::fileio::resolve_user_path;
 use crate::formula::{self, CellRef, MAX_COLS, MAX_ROWS, cell_name};
@@ -54,6 +60,32 @@ impl Pending {
     }
 }
 
+/// What a pressed region of the screen does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Hit {
+    /// Run the command bound to Ctrl+letter.
+    Ctrl(char),
+    Help,
+    Sheet(usize),
+    NewSheet,
+    FormulaBar,
+    Yes,
+    No,
+}
+
+/// Where the grid was drawn last frame, for turning pointer positions into cells.
+#[derive(Debug, Clone, Default)]
+pub struct Geometry {
+    /// First screen row of cells.
+    pub first_row: u16,
+    /// Screen columns of the row numbers and the grid.
+    pub gutter_x: u16,
+    pub header_row: u16,
+    pub bottom: u16,
+    /// Visible columns as (column, screen x, width).
+    pub columns: Vec<(usize, u16, u16)>,
+}
+
 pub enum Mode {
     Normal,
     Edit(LineInput),
@@ -100,6 +132,12 @@ pub struct App {
     redo: Vec<Snapshot>,
     clip: Option<Clip>,
     search: String,
+    pub hits: HitMap<Hit>,
+    pub geometry: Geometry,
+    /// Keep the cursor in view while drawing. The wheel turns this off until the cursor moves.
+    pub follow: bool,
+    dragging: bool,
+    last_click: Option<(Instant, Pos)>,
 }
 
 /// Rewrites a formula as if it moved by `(dr, dc)`; off-sheet references become `#REF!`.
@@ -148,6 +186,11 @@ impl App {
             redo: Vec::new(),
             clip: None,
             search: String::new(),
+            hits: HitMap::default(),
+            geometry: Geometry::default(),
+            follow: true,
+            dragging: false,
+            last_click: None,
         }
     }
 
@@ -182,6 +225,7 @@ impl App {
             match event::read()? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => self.on_key(key),
                 Event::Paste(text) => self.on_paste(&text),
+                Event::Mouse(mouse) => self.on_mouse(mouse),
                 _ => {}
             }
         }
@@ -255,6 +299,7 @@ impl App {
     // Cursor movement
 
     fn jump(&mut self, pos: Pos, extend: bool) {
+        self.follow = true;
         if extend {
             self.anchor.get_or_insert(self.cursor);
         } else {
@@ -551,10 +596,163 @@ impl App {
         }
     }
 
+    // Mouse
+
+    /// The cell under a screen position, if it is on the grid.
+    fn cell_at(&self, column: u16, row: u16, clamp: bool) -> Option<Pos> {
+        let g = &self.geometry;
+        if g.columns.is_empty() || row < g.first_row {
+            return None;
+        }
+        if !clamp && row >= g.bottom {
+            return None;
+        }
+        let row = row.min(g.bottom.saturating_sub(1));
+        let line = self.top + (row - g.first_row) as usize;
+        let col = g
+            .columns
+            .iter()
+            .find(|&&(_, x, w)| column >= x && column < x + w)
+            .map(|&(c, _, _)| c)
+            .or_else(|| {
+                if !clamp {
+                    None
+                } else if column < g.columns[0].1 {
+                    Some(g.columns[0].0)
+                } else {
+                    g.columns.last().map(|&(c, _, _)| c)
+                }
+            })?;
+        Some((line.min(MAX_ROWS - 1), col))
+    }
+
+    fn finish_input(&mut self) {
+        match std::mem::replace(&mut self.mode, Mode::Normal) {
+            Mode::Edit(input) => self.commit_edit(&input.text),
+            Mode::Help | Mode::Prompt(..) => {}
+            other => self.mode = other,
+        }
+    }
+
+    pub fn on_mouse(&mut self, mouse: MouseEvent) {
+        let (column, row) = (mouse.column, mouse.row);
+        let shift = mouse.modifiers.contains(KeyModifiers::SHIFT);
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let hit = self.hits.at(column, row).cloned();
+                if matches!(self.mode, Mode::Confirm(_)) {
+                    match hit {
+                        Some(Hit::Yes) => {
+                            if let Mode::Confirm(action) =
+                                std::mem::replace(&mut self.mode, Mode::Normal)
+                            {
+                                self.run_pending(action);
+                            }
+                        }
+                        Some(Hit::No) => self.mode = Mode::Normal,
+                        _ => {}
+                    }
+                    return;
+                }
+                if matches!(self.mode, Mode::Help) {
+                    self.mode = Mode::Normal;
+                    return;
+                }
+                self.message = None;
+                self.finish_input();
+                match hit {
+                    Some(Hit::Ctrl(c)) => self.ctrl_key(c),
+                    Some(Hit::Help) => self.mode = Mode::Help,
+                    Some(Hit::Sheet(i)) => self.show_sheet(i.min(self.book.sheets.len() - 1)),
+                    Some(Hit::NewSheet) => self.new_sheet(),
+                    Some(Hit::FormulaBar) => self.start_edit(None),
+                    Some(Hit::Yes | Hit::No) => {}
+                    None => self.press_grid(column, row, shift),
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.dragging => {
+                if let Some(pos) = self.cell_at(column, row, true) {
+                    self.jump(pos, true);
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => self.dragging = false,
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                if !matches!(self.mode, Mode::Normal) {
+                    return;
+                }
+                let down = matches!(mouse.kind, MouseEventKind::ScrollDown);
+                self.follow = false;
+                if shift {
+                    self.left = if down {
+                        self.left.saturating_add(1).min(MAX_COLS - 1)
+                    } else {
+                        self.left.saturating_sub(1)
+                    };
+                } else {
+                    self.top = if down {
+                        (self.top + 3).min(MAX_ROWS - 1)
+                    } else {
+                        self.top.saturating_sub(3)
+                    };
+                }
+            }
+            MouseEventKind::ScrollLeft => {
+                self.follow = false;
+                self.left = self.left.saturating_sub(1);
+            }
+            MouseEventKind::ScrollRight => {
+                self.follow = false;
+                self.left = self.left.saturating_add(1).min(MAX_COLS - 1);
+            }
+            _ => {}
+        }
+    }
+
+    fn press_grid(&mut self, column: u16, row: u16, shift: bool) {
+        let g = self.geometry.clone();
+        // Column letters select the whole column; row numbers select the whole row.
+        if row == g.header_row && column >= g.gutter_x {
+            if let Some(&(c, _, _)) = g
+                .columns
+                .iter()
+                .find(|&&(_, x, w)| column >= x && column < x + w)
+            {
+                let last = self.sheet().extent().0.max(1) - 1;
+                self.anchor = Some((0, c));
+                self.cursor = (last, c);
+                self.follow = true;
+            }
+            return;
+        }
+        if column < g.gutter_x && row >= g.first_row && row < g.bottom {
+            let r = (self.top + (row - g.first_row) as usize).min(MAX_ROWS - 1);
+            let last = self.sheet().extent().1.max(1) - 1;
+            self.anchor = Some((r, 0));
+            self.cursor = (r, last);
+            self.follow = true;
+            return;
+        }
+        let Some(pos) = self.cell_at(column, row, false) else {
+            return;
+        };
+        let again = self
+            .last_click
+            .is_some_and(|(at, last)| last == pos && at.elapsed() < Duration::from_millis(450));
+        self.jump(pos, shift);
+        self.dragging = true;
+        self.last_click = Some((Instant::now(), pos));
+        if again {
+            self.last_click = None;
+            self.dragging = false;
+            self.start_edit(None);
+        }
+    }
+
     // Keyboard
 
     pub fn on_key(&mut self, key: KeyEvent) {
         self.message = None;
+        self.follow = true;
         match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::Normal => self.normal_key(key),
             Mode::Edit(input) => self.edit_key(input, key),
@@ -716,6 +914,75 @@ mod tests {
 
     fn app() -> App {
         App::new(Workbook::new(), None)
+    }
+
+    fn click(app: &mut App, column: u16, row: u16) {
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            app.on_mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            });
+        }
+    }
+
+    fn with_geometry(app: &mut App) {
+        app.geometry = Geometry {
+            first_row: 2,
+            gutter_x: 4,
+            header_row: 1,
+            bottom: 12,
+            columns: vec![(0, 4, 8), (1, 12, 8), (2, 20, 8)],
+        };
+    }
+
+    #[test]
+    fn clicking_a_cell_moves_the_cursor_and_dragging_selects() {
+        let mut a = app();
+        with_geometry(&mut a);
+        click(&mut a, 13, 4);
+        assert_eq!(a.cursor, (2, 1));
+        a.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 5,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        a.on_mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 22,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(a.selection(), ((0, 0), (3, 2)));
+    }
+
+    #[test]
+    fn clicking_a_column_letter_selects_the_column() {
+        let mut a = app();
+        with_geometry(&mut a);
+        enter(&mut a, "1");
+        enter(&mut a, "2");
+        click(&mut a, 14, 1);
+        assert_eq!(a.selection(), ((0, 1), (1, 1)));
+    }
+
+    #[test]
+    fn the_wheel_scrolls_without_moving_the_cursor() {
+        let mut a = app();
+        a.on_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 5,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(a.top, 3);
+        assert_eq!(a.cursor, (0, 0));
+        assert!(!a.follow);
     }
 
     #[test]

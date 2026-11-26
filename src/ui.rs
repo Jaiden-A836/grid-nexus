@@ -6,7 +6,9 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 
-use crate::app::{App, Mode};
+use forge_ui::kit::{Button, bar_note, chip_row, draw_buttons};
+
+use crate::app::{App, Hit, Mode};
 use crate::formula::{MAX_ROWS, cell_name, col_name};
 use crate::sheet::Sheet;
 use crate::theme::{
@@ -17,9 +19,15 @@ const DEFAULT_WIDTH: usize = 12;
 const MIN_WIDTH: usize = 8;
 const MAX_WIDTH: usize = 34;
 
-const HINTS: &str = "F1 Help  ^S Save  ^Z Undo  ^F Find  ^Q Quit";
+const HINTS: &str = "click a cell \u{b7} drag to select \u{b7} double-click to edit \u{b7} F1 help";
 
 const HELP: &[(&str, &str)] = &[
+    (
+        "Mouse",
+        "Click a cell, drag to select, double-click to edit",
+    ),
+    ("", "Click a column letter or row number to select it"),
+    ("", "Wheel scrolls, Shift+wheel scrolls sideways"),
     ("Move", "Arrows  PgUp/PgDn  Home/End  ^Home/^End"),
     ("Select", "Shift+Arrows"),
     ("Edit", "Type, or Enter/F2 to edit the cell"),
@@ -39,23 +47,73 @@ const HELP: &[(&str, &str)] = &[
 ];
 
 pub fn draw(f: &mut Frame, app: &mut App) {
+    app.hits.clear();
     let area = f.area();
     f.render_widget(
         Block::new().style(Style::new().bg(background()).fg(text_primary())),
         area,
     );
-    let [bar, grid, status] = Layout::vertical([
+    let [tools, bar, grid, tabs, status] = Layout::vertical([
+        Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Min(1),
         Constraint::Length(1),
+        Constraint::Length(1),
     ])
     .areas(area);
+    draw_toolbar(f, app, tools);
     draw_formula_bar(f, app, bar);
     draw_grid(f, app, grid);
+    draw_tabs(f, app, tabs);
     draw_status(f, app, status);
     if matches!(app.mode, Mode::Help) {
         draw_help(f, area);
     }
+}
+
+fn draw_toolbar(f: &mut Frame, app: &mut App, area: Rect) {
+    f.render_widget(Block::new().style(Style::new().bg(surface_raised())), area);
+    let can_delete_sheet = app.book.sheets.len() > 1;
+    let left = [
+        Button::new("New", Hit::Ctrl('n')),
+        Button::new("Open", Hit::Ctrl('o')),
+        Button::new("Save", Hit::Ctrl('s')),
+        Button::new("Undo", Hit::Ctrl('z')),
+        Button::new("Redo", Hit::Ctrl('y')),
+        Button::new("Cut", Hit::Ctrl('x')),
+        Button::new("Copy", Hit::Ctrl('c')),
+        Button::new("Paste", Hit::Ctrl('v')),
+        Button::new("+Row", Hit::Ctrl('r')),
+        Button::new("\u{2212}Row", Hit::Ctrl('d')),
+        Button::new("+Col", Hit::Ctrl('l')),
+        Button::new("\u{2212}Col", Hit::Ctrl('k')),
+        Button::new("Find", Hit::Ctrl('f')),
+    ];
+    let right = [
+        Button::new("\u{2212}Sheet", Hit::Ctrl('w')).enabled(can_delete_sheet),
+        Button::new("Help", Hit::Help),
+    ];
+    draw_buttons(f, &mut app.hits, area, &left, &right);
+}
+
+fn draw_tabs(f: &mut Frame, app: &mut App, area: Rect) {
+    f.render_widget(Block::new().style(Style::new().bg(surface_raised())), area);
+    let mut chips: Vec<(String, bool, Hit)> = app
+        .book
+        .sheets
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.name.clone(), i == app.active, Hit::Sheet(i)))
+        .collect();
+    chips.push(("+".to_owned(), false, Hit::NewSheet));
+    let end = chip_row(f, &mut app.hits, area, &chips);
+    let (rows, cols) = app.sheet().extent();
+    bar_note(
+        f,
+        area,
+        end,
+        &format!("{rows} rows \u{b7} {cols} columns used "),
+    );
 }
 
 fn fit(text: &str, width: usize) -> String {
@@ -72,7 +130,8 @@ fn window(text: &str, cursor: usize, width: usize) -> (String, usize) {
     (text.chars().skip(skip).take(width).collect(), cursor - skip)
 }
 
-fn draw_formula_bar(f: &mut Frame, app: &App, area: Rect) {
+fn draw_formula_bar(f: &mut Frame, app: &mut App, area: Rect) {
+    app.hits.push(area, Hit::FormulaBar);
     let ((r0, c0), (r1, c1)) = app.selection();
     let label = if (r0, c0) == (r1, c1) {
         cell_name(r0, c0)
@@ -153,10 +212,12 @@ fn draw_grid(f: &mut Frame, app: &mut App, area: Rect) {
     let rows_visible = (area.height as usize).saturating_sub(1);
     app.page_rows = rows_visible.max(1);
     let (cur_row, cur_col) = app.cursor;
-    if cur_row < app.top {
-        app.top = cur_row;
-    } else if rows_visible > 0 && cur_row >= app.top + rows_visible {
-        app.top = cur_row + 1 - rows_visible;
+    if app.follow {
+        if cur_row < app.top {
+            app.top = cur_row;
+        } else if rows_visible > 0 && cur_row >= app.top + rows_visible {
+            app.top = cur_row + 1 - rows_visible;
+        }
     }
 
     let sheet = app.sheet();
@@ -166,13 +227,16 @@ fn draw_grid(f: &mut Frame, app: &mut App, area: Rect) {
     let gutter = (last_row.to_string().len() + 2).max(4);
     let avail = (area.width as usize).saturating_sub(gutter);
 
-    let mut left = app.left.min(cur_col);
-    while left < cur_col && (left..=cur_col).map(width_of).sum::<usize>() > avail {
+    let mut left = if app.follow {
+        app.left.min(cur_col)
+    } else {
+        app.left
+    };
+    while app.follow && left < cur_col && (left..=cur_col).map(width_of).sum::<usize>() > avail {
         left += 1;
     }
     app.left = left;
 
-    let sheet = app.sheet();
     let ((sr0, sc0), (sr1, sc1)) = app.selection();
     let editing = match &app.mode {
         Mode::Edit(input) => Some(input.text.as_str()),
@@ -193,6 +257,22 @@ fn draw_grid(f: &mut Frame, app: &mut App, area: Rect) {
         used += w;
     }
 
+    let mut x_at = area.x + gutter as u16;
+    app.geometry = crate::app::Geometry {
+        first_row: area.y + 1,
+        gutter_x: area.x + gutter as u16,
+        header_row: area.y,
+        bottom: area.y + 1 + (last_row - app.top) as u16,
+        columns: columns
+            .iter()
+            .map(|&(c, w)| {
+                let entry = (c, x_at, w as u16);
+                x_at += w as u16;
+                entry
+            })
+            .collect(),
+    };
+    let sheet = app.sheet();
     let header_style = Style::new().bg(surface_raised()).fg(muted());
     let header_active = Style::new()
         .bg(surface_raised())
@@ -266,7 +346,7 @@ fn draw_grid(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_widget(Paragraph::new(lines), area);
 }
 
-fn draw_status(f: &mut Frame, app: &App, area: Rect) {
+fn draw_status(f: &mut Frame, app: &mut App, area: Rect) {
     let bar = Style::new().bg(surface_raised()).fg(text_primary());
     f.render_widget(Block::new().style(bar), area);
     match &app.mode {
@@ -289,6 +369,11 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
                 Paragraph::new(text).style(bar.fg(warn()).add_modifier(Modifier::BOLD)),
                 area,
             );
+            let buttons = [
+                Button::new("Yes", Hit::Yes).on(true),
+                Button::new("No", Hit::No),
+            ];
+            draw_buttons(f, &mut app.hits, area, &[], &buttons);
             return;
         }
         _ => {}
